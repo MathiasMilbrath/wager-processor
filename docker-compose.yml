@@ -1,0 +1,84 @@
+name: wager-processor
+
+# SQS emulator: MiniStack (free, no account). LocalStack's latest images require an auth token
+# since 2026-03 (see README). To use LocalStack instead, replace the `sqs` service image with
+# `localstack/localstack` + `LOCALSTACK_AUTH_TOKEN` and `SERVICES=sqs`; nothing else changes
+# because both listen on :4566 and the app only talks to the SQS API.
+
+x-app-env: &app-env
+  PORT: "3000"
+  DATABASE_URL: postgres://wager:wager@postgres:5432/wager
+  DB_POOL_MAX: "10"
+  AWS_REGION: us-east-1
+  AWS_ENDPOINT_URL: http://sqs:4566
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  QUEUE_AUTO_CREATE: "true"
+  CONSUMER_ENABLED: "true"
+  OUTBOX_PUBLISHER_ENABLED: "true"
+  REFERENCE_RETRY_ENABLED: "true"
+
+x-app: &app
+  build: .
+  restart: unless-stopped
+  stop_grace_period: 30s
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    sqs:
+      condition: service_started
+  environment: *app-env
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    command: ["postgres", "-c", "max_connections=300"]
+    environment:
+      POSTGRES_USER: wager
+      POSTGRES_PASSWORD: wager
+      POSTGRES_DB: wager
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/10-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wager -d wager"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  sqs:
+    image: ministackorg/ministack
+    restart: unless-stopped
+    ports:
+      - "4566:4566"
+
+  migrate:
+    build: .
+    command: ["bun", "run", "migrate:up"]
+    environment:
+      DATABASE_URL: postgres://wager:wager@postgres:5432/wager
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Three identical instances: any of them can receive HTTP traffic, consume SQS,
+  # publish the outbox and reprocess PENDING_REFERENCE rows. Correctness never depends
+  # on there being exactly one of them.
+  app-1:
+    <<: *app
+    ports:
+      - "3001:3000"
+  app-2:
+    <<: *app
+    ports:
+      - "3002:3000"
+  app-3:
+    <<: *app
+    ports:
+      - "3003:3000"
+
+volumes:
+  pgdata:
